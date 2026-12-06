@@ -1,0 +1,81 @@
+campaign: rtx-pro-6000-qwen3-8b
+machine:
+  name: rtx_pro_6000
+  arch: sm_120
+  peak_bw_gbs: 1792.0
+  unified_memory: false
+  nsys_set: gb20x
+  clock_lock_mhz: null
+  cool_c: 65.0
+  record_hz: 20.0
+
+paths:
+  infer_eval_dir: ~/projects/infer-eval
+  mini_oracle_dir: ~/projects/mini-oracle
+  engine_workdir: ~/projects/llama.cpp
+  results_dir: results
+
+engine:
+  adapter: llama_cpp
+  model_profile: qwen3-8b
+  quant: q4_0
+  gguf_path: ~/models/Qwen3-8B-Q4_K_M.gguf
+  build_dir: ~/projects/llama.cpp/build
+  extra_args: []
+
+scope:
+  allowed_file: ggml/src/ggml-cuda/mmq.cu
+
+regimes:
+  active: [n1, n16, pp2048]
+  weights:
+    n1: 1.0
+    n16: 1.0
+    pp2048: 1.0
+  targets_tok_s:
+    n1: 350.00
+    n16: 3200.00
+    pp2048: 6000.00
+  sol_memcpy_gbs: 1550.0
+  oracle_tag: uncalibrated
+  params:
+    n1:
+      ctx: 512
+      steps: 256
+    n16:
+      ctx: 512
+      steps: 256
+      batch: 16
+    pp2048:
+      ctx: 2048
+      steps: 8
+
+parity:
+  min_cos: 0.995
+  greedy_tokens: 64
+  seed: 42
+  prompts:
+    - "Explain in three concise sentences why autoregressive LLM decoding is memory-bandwidth bound."
+    - "Write a short Python function returning the geometric mean of a list of positive numbers."
+  check_perplexity: false
+  max_ppl_drift_pct: 0.5
+
+hygiene:
+  max_mem_drop_pct: 2.0
+  max_non_p0_pct: 2.0
+  cooldown_timeout_s: 600
+
+validation:
+  min_gain_pct: 1.0
+  max_regime_regression_pct: 1.5
+  confirm_pairs: 3
+  build_timeout_s: 240
+  parity_timeout_s: 120
+  regime_timeout_s: 180
+
+profiling:
+  enabled: true
+  regime: n1
+  ncu_skip: 0
+  ncu_count: 25
+  ncu_timeout_s: 300
