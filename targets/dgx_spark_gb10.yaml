@@ -19,7 +19,7 @@ engine:
   adapter: llama_cpp
   model_profile: qwen3-4b
   quant: q4_0
-  gguf_path: ~/models/Qwen3-4B-Q4_K_M.gguf
+  gguf_path: null
   build_dir: ~/projects/llama.cpp/build
   extra_args: []
 
@@ -33,11 +33,11 @@ regimes:
     n16: 1.0
     pp2048: 1.0
   targets_tok_s:
-    n1: 108.00
-    n16: 900.00
-    pp2048: 1200.00
-  sol_memcpy_gbs: 235.0
-  oracle_tag: uncalibrated
+    n1: 100.94
+    n16: 889.89
+    pp2048: 1275.05
+  sol_memcpy_gbs: 263.63
+  oracle_tag: sol-sm121-v1
   params:
     n1:
       ctx: 512
