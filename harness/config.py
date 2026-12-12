@@ -90,6 +90,7 @@ class ValidationConfig:
     min_gain_pct: float = 1.5
     max_regime_regression_pct: float = 1.5
     confirm_pairs: int = 3
+    warmup_runs: int = 0
     build_timeout_s: float = 180.0
     parity_timeout_s: float = 120.0
     regime_timeout_s: float = 180.0
@@ -280,12 +281,15 @@ def load_config(path: str | Path) -> CampaignConfig:
         min_gain_pct=float(val_raw.get("min_gain_pct", 1.5)),
         max_regime_regression_pct=float(val_raw.get("max_regime_regression_pct", 1.5)),
         confirm_pairs=int(val_raw.get("confirm_pairs", 3)),
+        warmup_runs=int(val_raw.get("warmup_runs", 0)),
         build_timeout_s=float(val_raw.get("build_timeout_s", 180.0)),
         parity_timeout_s=float(val_raw.get("parity_timeout_s", 120.0)),
         regime_timeout_s=float(val_raw.get("regime_timeout_s", 180.0)),
     )
     if validation.confirm_pairs < 1:
         raise ConfigError("validation.confirm_pairs must be >= 1")
+    if validation.warmup_runs < 0:
+        raise ConfigError("validation.warmup_runs must be >= 0")
     if validation.min_gain_pct < 0 or validation.max_regime_regression_pct < 0:
         raise ConfigError("validation thresholds must be >= 0")
 

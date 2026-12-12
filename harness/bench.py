@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import math
@@ -68,6 +68,7 @@ class ABConfirmResult:
     median_a: dict[str, float]
     median_b: dict[str, float]
     veto_reasons: list[str]
+    regime_median_deltas_pct: dict[str, float] = field(default_factory=dict)
 
 
 def compute_composite_score(
@@ -211,7 +212,15 @@ def evaluate_ab_pairs(
 
     median_a = {r: statistics.median([p[r] for p in pairs_a]) for r in active}
     median_b = {r: statistics.median([p[r] for p in pairs_b]) for r in active}
-    vetoed, veto_reasons = check_regression_veto(median_b, median_a, active, max_regression_pct)
+    regime_median_deltas_pct: dict[str, float] = {}
+    veto_reasons: list[str] = []
+    for r in active:
+        pair_deltas = [(pb[r] - pa[r]) / pa[r] * 100.0 for pa, pb in zip(pairs_a, pairs_b)]
+        med_delta = statistics.median(pair_deltas)
+        regime_median_deltas_pct[r] = med_delta
+        if not math.isfinite(med_delta) or med_delta < -max_regression_pct:
+            veto_reasons.append(f"{r} regressed {med_delta:.2f}% (limit -{max_regression_pct:.2f}%)")
+    vetoed = bool(veto_reasons)
 
     passed = (median_gain >= min_gain_pct) and (pairs_won >= quorum) and (not vetoed)
     return ABConfirmResult(
@@ -224,6 +233,7 @@ def evaluate_ab_pairs(
         median_a=median_a,
         median_b=median_b,
         veto_reasons=veto_reasons,
+        regime_median_deltas_pct=regime_median_deltas_pct,
     )
 
 
@@ -467,6 +477,7 @@ def run_benchmark(
     check_dirty: bool = False,
     no_clock_lock: bool = False,
     no_nvml: bool = False,
+    no_warmup: bool = False,
     skip_cooldown: bool = False,
     skip_preflight: bool = False,
     skip_profile: bool = False,
@@ -658,6 +669,13 @@ def run_benchmark(
     # 5. Stage 1 timing + optional Stage 2 A/B confirmation under opt-in ClockLock
     try:
         with ClockLock(cfg.machine.clock_lock_mhz, enabled=not no_clock_lock):
+            warmup_done = 0
+            if init_baseline and not no_warmup and cfg.validation.warmup_runs > 0:
+                for w_idx in range(cfg.validation.warmup_runs):
+                    for regime in cfg.regimes.active:
+                        adapter.run_regime(cand_bin_dir, regime, iter_dir, tag=f"warmup{w_idx}")
+                    warmup_done += 1
+
             stage1_regimes: dict[str, float] = {}
             stage1_hyg: list[HygieneReport] = []
             for regime in cfg.regimes.active:
@@ -721,7 +739,11 @@ def run_benchmark(
                 if not skip_profile:
                     run_profile_hook(adapter, best_bin_dir, cfg, campaign_dir, iter_dir, is_baseline=True)
                 _refresh_active_tactics()
-                metrics["METRIC_CONFIRM_AB"] = "SKIPPED (baseline)"
+                metrics["METRIC_CONFIRM_AB"] = (
+                    f"SKIPPED (baseline, warmup_runs={warmup_done})"
+                    if warmup_done > 0
+                    else "SKIPPED (baseline)"
+                )
                 return _finalize(
                     "KEEP",
                     score=s1_score,
@@ -733,13 +755,9 @@ def run_benchmark(
                 )
 
             assert best_score is not None and best_regimes is not None
-            vetoed_s1, veto_s1_reasons = check_regression_veto(
-                stage1_regimes, best_regimes, cfg.regimes.active, cfg.validation.max_regime_regression_pct
-            )
             threshold = best_score * (1.0 + cfg.validation.min_gain_pct / 100.0)
-            if vetoed_s1 or s1_score <= threshold:
-                reason = "; ".join(veto_s1_reasons) if vetoed_s1 else "below min_gain_pct"
-                metrics["METRIC_CONFIRM_AB"] = f"SKIPPED ({reason})"
+            if s1_score <= threshold:
+                metrics["METRIC_CONFIRM_AB"] = "SKIPPED (below min_gain_pct)"
                 return _finalize(
                     "DISCARD",
                     score=s1_score,
@@ -749,7 +767,10 @@ def run_benchmark(
                     confirm_status="SKIPPED",
                 )
 
-            # Stage 2: alternating A/B, B/A, A/B confirmation
+            # Stage 2: interleaved per-regime ABBA confirmation
+            # Pair 0, 2, ... -> (A=baseline, B=candidate); Pair 1, 3, ... -> (B=candidate, A=baseline).
+            # Interleaving per regime runs A and B back-to-back for each regime, avoiding cross-regime
+            # residual heating (e.g. n16 -> n1) while cancelling thermal drift across pairs.
             pairs_a: list[dict[str, float]] = []
             pairs_b: list[dict[str, float]] = []
             ab_hyg: list[HygieneReport] = list(stage1_hyg)
@@ -757,9 +778,9 @@ def run_benchmark(
             for pair_idx in range(cfg.validation.confirm_pairs):
                 order = ("A", "B") if (pair_idx % 2 == 0) else ("B", "A")
                 shot_vals: dict[str, dict[str, float]] = {"A": {}, "B": {}}
-                for side in order:
-                    target_bin = best_bin_dir if side == "A" else cand_bin_dir
-                    for regime in cfg.regimes.active:
+                for regime in cfg.regimes.active:
+                    for side in order:
+                        target_bin = best_bin_dir if side == "A" else cand_bin_dir
                         res, hyg = _run_regime_checked(
                             adapter,
                             target_bin,
@@ -783,6 +804,7 @@ def run_benchmark(
                                 confirm_status="ABORTED",
                             )
                         shot_vals[side][regime] = res.tok_s
+                for side in order:
                     side_ok, side_msg = validate_regime_metrics(shot_vals[side], cfg.regimes.active)
                     if not side_ok:
                         metrics["METRIC_REGIMES"] = f"INVALID ({side_msg})"
@@ -804,9 +826,13 @@ def run_benchmark(
             confirmed_score = compute_composite_score(
                 ab.median_b, cfg.regimes.targets_tok_s, cfg.regimes.weights, cfg.regimes.active
             )
+            regime_deltas_str = ", ".join(
+                f"{r}={ab.regime_median_deltas_pct[r]:+.2f}%" for r in cfg.regimes.active
+            )
             ab_detail = (
                 f"{ab.pairs_won}/{ab.total_pairs} pairs won, "
-                f"med_gain={ab.median_gain_pct:+.2f}%, spread={ab.spread_pct:.1f}%"
+                f"med_gain={ab.median_gain_pct:+.2f}%, spread={ab.spread_pct:.1f}%, "
+                f"regimes=[{regime_deltas_str}]"
             )
             if ab.veto_reasons:
                 ab_detail += f", veto={'; '.join(ab.veto_reasons)}"
@@ -835,8 +861,9 @@ def run_benchmark(
                     confirm_status="PASS",
                 )
 
+            fail_decision = "DISCARD" if ab.veto_reasons else "NOISE_DISCARD"
             return _finalize(
-                "NOISE_DISCARD",
+                fail_decision,
                 score=confirmed_score,
                 regimes=ab.median_b,
                 parity_status="PASS",
@@ -859,6 +886,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-dirty", action="store_true", help="Validate scope against working tree instead of HEAD~1..HEAD.")
     parser.add_argument("--no-clock-lock", action="store_true", help="Disable opt-in nvidia-smi -lgc clock locking.")
     parser.add_argument("--no-nvml", action="store_true", help="Skip infer-gpu doctor/record/analyze (offline/mock mode).")
+    parser.add_argument("--no-warmup", action="store_true", help="Skip unscored baseline warmup runs even when warmup_runs > 0.")
     parser.add_argument("--skip-cooldown", action="store_true", help="Skip GPU temperature cooldown polling.")
     parser.add_argument("--skip-preflight", action="store_true", help="Skip infer-gpu doctor preflight.")
     parser.add_argument("--skip-profile", action="store_true", help="Skip infer-gpu ncu profile hook.")
@@ -872,6 +900,7 @@ def main(argv: list[str] | None = None) -> int:
         check_dirty=args.check_dirty,
         no_clock_lock=args.no_clock_lock,
         no_nvml=args.no_nvml,
+        no_warmup=args.no_warmup,
         skip_cooldown=args.skip_cooldown,
         skip_preflight=args.skip_preflight,
         skip_profile=args.skip_profile,

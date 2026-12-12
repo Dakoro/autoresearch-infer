@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import json
 import math
 from pathlib import Path
@@ -12,8 +13,8 @@ import pytest
 import yaml
 
 from harness.adapters import LlamaCppAdapter
-from harness.bench import run_benchmark, validate_parity_result
-from harness.config import load_config
+from harness.bench import evaluate_ab_pairs, run_benchmark, validate_parity_result
+from harness.config import ConfigError, load_config
 from harness.parity import ParityResult, verify_llamacpp_parity
 from harness.tactics import (
     TacticValidationError,
@@ -522,3 +523,386 @@ def test_anti_vacuous_pass_mutations(tmp_path: Path) -> None:
         adapter.parse_regime_output("n1", "METRIC_TOK_S: nan\n")
     with pytest.raises(ValueError):
         adapter.parse_regime_output("n1", f"METRIC_TOK_S: {math.inf}\n")
+
+
+def _make_sequenced_oracle_repo(repo: Path, branch: str = "autoresearch/abba") -> None:
+    """Fake mini-oracle repo supporting per-(id, regime) value sequences and call tracing."""
+    makefile = (
+        ".PHONY: all build/mini-oracle\n"
+        "all: build/mini-oracle\n"
+        "build/mini-oracle:\n"
+        "\tmkdir -p build\n"
+        f'\t"{sys.executable}" tools/gen_bin.py src/kernels.cuh build/mini-oracle\n'
+    )
+    fake_bin_template = textwrap.dedent(
+        """\
+        #!__PYTHON__
+        import json, os, sys
+        cfg = __CFG__
+        args = sys.argv[1:]
+        regime = args[args.index("--regime") + 1] if "--regime" in args else "n1"
+        json_out = args[args.index("--json-out") + 1] if "--json-out" in args else None
+        skip_parity = "--skip-parity" in args
+        bin_id = cfg.get("id", "base")
+
+        trace_file = os.environ.get("FAKE_ORACLE_TRACE_FILE")
+        if skip_parity and trace_file:
+            with open(trace_file, "a", encoding="utf-8") as tf:
+                tf.write(json.dumps({"id": bin_id, "regime": regime, "json_out": json_out}) + "\\n")
+
+        seq_file = os.environ.get(f"FAKE_ORACLE_SEQ_{bin_id}_{regime}")
+        if skip_parity and seq_file and os.path.exists(seq_file):
+            vals = json.loads(open(seq_file, encoding="utf-8").read())
+            tok_s = float(vals.pop(0) if len(vals) > 1 else vals[0])
+            open(seq_file, "w", encoding="utf-8").write(json.dumps(vals))
+        else:
+            tok_s = float(cfg["tok_s"][regime])
+
+        payload = {
+            "parity_status": "PASS",
+            "parity_cos": 0.9999,
+            "checksum": 123.45,
+            "tok_s": tok_s,
+            "eff_bw_gbs": tok_s * 2.0,
+            "mbu_pct": 80.0,
+            "sol_memcpy_gbs": 247.5,
+        }
+        if json_out:
+            open(json_out, "w", encoding="utf-8").write(json.dumps(payload))
+        print("METRIC_PARITY: PASS (cos=0.999900)")
+        print(f"METRIC_TOK_S: {tok_s:.2f}")
+        print("METRIC_CHECKSUM: 123.450000")
+        """
+    )
+    gen_bin = (
+        "import json, stat, sys\n"
+        "from pathlib import Path\n"
+        f"TEMPLATE = {fake_bin_template!r}\n"
+        "cfg = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+        "out = Path(sys.argv[2])\n"
+        "script = TEMPLATE.replace('__PYTHON__', sys.executable).replace('__CFG__', repr(cfg))\n"
+        "out.write_text(script, encoding='utf-8')\n"
+        "out.chmod(out.stat().st_mode | stat.S_IEXEC)\n"
+    )
+    base_kernel = json.dumps({"id": "base", "tok_s": {"n1": 100.0, "n16": 850.0, "pp2048": 700.0}})
+    _init_git_repo(
+        repo,
+        {
+            "Makefile": makefile,
+            "tools/gen_bin.py": gen_bin,
+            "src/kernels.cuh": base_kernel,
+        },
+        branch=branch,
+    )
+
+
+def test_abba_execution_order_and_paired_deltas(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    infer_repo = tmp_path / "infer-eval"
+    oracle_repo = tmp_path / "mini-oracle"
+    _init_git_repo(infer_repo, {"README.md": "infer-eval\n"}, branch="main")
+    _make_sequenced_oracle_repo(oracle_repo, branch="autoresearch/abba-order")
+
+    results_dir = tmp_path / "results"
+    cfg_path = _write_campaign_yaml(
+        tmp_path / "abba.yaml",
+        infer_eval_dir=infer_repo,
+        mini_oracle_dir=oracle_repo,
+        engine_workdir=oracle_repo,
+        results_dir=results_dir,
+    )
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw["regimes"]["active"] = ["n1", "n16"]
+    raw["validation"]["confirm_pairs"] = 4
+    cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    cfg = load_config(cfg_path)
+
+    base = run_benchmark(
+        cfg,
+        init_baseline=True,
+        no_clock_lock=True,
+        no_nvml=True,
+        skip_cooldown=True,
+        skip_profile=True,
+        harness_root=tmp_path,
+    )
+    assert base["decision"] == "KEEP"
+
+    # Candidate with solid gain -> enters 4-pair ABBA confirmation
+    (oracle_repo / "src/kernels.cuh").write_text(
+        json.dumps({"id": "cand", "tok_s": {"n1": 101.0, "n16": 935.0, "pp2048": 700.0}}),
+        encoding="utf-8",
+    )
+    _git(oracle_repo, "add", "src/kernels.cuh")
+    _git(oracle_repo, "commit", "-m", "exp: faster n16 kernel")
+
+    trace_file = tmp_path / "trace.jsonl"
+    monkeypatch.setenv("FAKE_ORACLE_TRACE_FILE", str(trace_file))
+
+    res = run_benchmark(
+        cfg,
+        no_clock_lock=True,
+        no_nvml=True,
+        skip_cooldown=True,
+        skip_profile=True,
+        harness_root=tmp_path,
+    )
+    assert res["decision"] == "KEEP"
+    assert "regimes=[n1=+1.00%, n16=+10.00%]" in res["metrics"]["METRIC_CONFIRM_AB"]
+
+    events = [json.loads(ln) for ln in trace_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    ab_events = [e for e in events if e["json_out"] and "ab_p" in Path(e["json_out"]).name]
+
+    # Interleaved per-regime ABBA across 4 pairs:
+    # pair 0: (base, cand), pair 1: (cand, base), pair 2: (base, cand), pair 3: (cand, base)
+    expected_full = [
+        ("base", "n1"), ("cand", "n1"), ("base", "n16"), ("cand", "n16"),
+        ("cand", "n1"), ("base", "n1"), ("cand", "n16"), ("base", "n16"),
+        ("base", "n1"), ("cand", "n1"), ("base", "n16"), ("cand", "n16"),
+        ("cand", "n1"), ("base", "n1"), ("cand", "n16"), ("base", "n16"),
+    ]
+    assert [(e["id"], e["regime"]) for e in ab_events] == expected_full
+
+    for regime in ("n1", "n16"):
+        per_regime_order = [e["id"] for e in ab_events if e["regime"] == regime]
+        assert per_regime_order == ["base", "cand", "cand", "base", "base", "cand", "cand", "base"]
+
+    # Unit check on paired per-regime deltas under strong pair-to-pair thermal shift
+    ab = evaluate_ab_pairs(
+        pairs_a=[
+            {"n1": 100.0, "n16": 850.0},
+            {"n1": 90.0, "n16": 800.0},
+            {"n1": 85.0, "n16": 760.0},
+        ],
+        pairs_b=[
+            {"n1": 98.0, "n16": 918.0},   # pair 0: n1=-2.0% (one-off dip), n16=+8.0%
+            {"n1": 89.8, "n16": 864.0},   # pair 1: n1=-0.22%, n16=+8.0%
+            {"n1": 85.0, "n16": 820.8},   # pair 2: n1=0.0%, n16=+8.0%
+        ],
+        targets={"n1": 100.0, "n16": 850.0},
+        weights={"n1": 1.0, "n16": 1.0},
+        active=["n1", "n16"],
+        min_gain_pct=1.5,
+        max_regression_pct=1.5,
+    )
+    assert ab.passed is True
+    assert ab.veto_reasons == []
+    assert ab.regime_median_deltas_pct["n1"] == pytest.approx((89.8 - 90.0) / 90.0 * 100.0, rel=1e-4)
+    assert ab.regime_median_deltas_pct["n16"] == pytest.approx(8.0, rel=1e-4)
+
+
+def test_baseline_warmup_runs_and_target_configs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+
+    # Backward compatibility: existing targets without warmup_runs default to 0
+    spark_cfg = load_config(repo_root / "targets" / "dgx_spark_gb10.yaml")
+    assert spark_cfg.validation.warmup_runs == 0
+
+    # Laptop target has portable hygiene defaults
+    laptop_cfg = load_config(repo_root / "targets" / "rtx4070_laptop.yaml")
+    assert laptop_cfg.machine.cool_c == 70.0
+    assert laptop_cfg.machine.clock_lock_mhz is None
+    assert laptop_cfg.validation.warmup_runs == 1
+
+    infer_repo = tmp_path / "infer-eval"
+    oracle_repo = tmp_path / "mini-oracle"
+    _init_git_repo(infer_repo, {"README.md": "infer-eval\n"}, branch="main")
+    _make_sequenced_oracle_repo(oracle_repo, branch="autoresearch/warmup-test")
+
+    results_dir = tmp_path / "results"
+    cfg_path = _write_campaign_yaml(
+        tmp_path / "warmup.yaml",
+        infer_eval_dir=infer_repo,
+        mini_oracle_dir=oracle_repo,
+        engine_workdir=oracle_repo,
+        results_dir=results_dir,
+    )
+
+    # Negative warmup_runs rejected by strict config validation
+    bad_path = tmp_path / "bad_warmup.yaml"
+    bad_raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    bad_raw["validation"]["warmup_runs"] = -1
+    bad_path.write_text(yaml.safe_dump(bad_raw, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ConfigError, match="warmup_runs"):
+        load_config(bad_path)
+
+    trace_file = tmp_path / "warmup_trace.jsonl"
+    monkeypatch.setenv("FAKE_ORACLE_TRACE_FILE", str(trace_file))
+
+    # 1. warmup_runs == 0 -> NO warmup executions before baseline
+    cfg_zero = load_config(cfg_path)
+    assert cfg_zero.validation.warmup_runs == 0
+    res_zero = run_benchmark(
+        cfg_zero,
+        init_baseline=True,
+        no_clock_lock=True,
+        no_nvml=True,
+        skip_cooldown=True,
+        skip_profile=True,
+        harness_root=tmp_path,
+    )
+    assert res_zero["decision"] == "KEEP"
+    assert res_zero["metrics"]["METRIC_CONFIRM_AB"] == "SKIPPED (baseline)"
+    zero_events = [json.loads(ln) for ln in trace_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert not any("warmup" in Path(e["json_out"]).name for e in zero_events)
+    assert len(zero_events) == 3  # only n1, n16, pp2048 stage-1
+
+    # 2. warmup_runs == 2 -> 2 unscored warmup passes run BEFORE scored baseline measurement
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw["validation"]["warmup_runs"] = 2
+    cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    cfg_warm = load_config(cfg_path)
+
+    # Cold first two runs (105.0, 102.0), then steady warm third run (98.0) -> baseline must record 98.0
+    seq_n1 = tmp_path / "base_n1_seq.json"
+    seq_n1.write_text(json.dumps([105.0, 102.0, 98.0]), encoding="utf-8")
+    monkeypatch.setenv("FAKE_ORACLE_SEQ_base_n1", str(seq_n1))
+    trace_file.write_text("", encoding="utf-8")
+
+    res_warm = run_benchmark(
+        cfg_warm,
+        init_baseline=True,
+        no_clock_lock=True,
+        no_nvml=True,
+        skip_cooldown=True,
+        skip_profile=True,
+        harness_root=tmp_path,
+    )
+    assert res_warm["decision"] == "KEEP"
+    assert res_warm["metrics"]["METRIC_CONFIRM_AB"] == "SKIPPED (baseline, warmup_runs=2)"
+    warm_events = [json.loads(ln) for ln in trace_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    names = [Path(e["json_out"]).name for e in warm_events]
+    assert names[:6] == [
+        "warmup0_n1.json",
+        "warmup0_n16.json",
+        "warmup0_pp2048.json",
+        "warmup1_n1.json",
+        "warmup1_n16.json",
+        "warmup1_pp2048.json",
+    ]
+    assert all(n.startswith("s1_") for n in names[6:])
+
+    state = json.loads((results_dir / "mem-gate-camp" / "best_state.json").read_text(encoding="utf-8"))
+    assert state["regimes"]["n1"] == pytest.approx(98.0)
+
+    # Warmup runs must not add extra rows to results.tsv (2 baseline runs total so far)
+    with (results_dir / "mem-gate-camp" / "results.tsv").open("r", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh, delimiter="\t"))
+    assert len(rows) == 2
+
+    # 3. --no-warmup (no_warmup=True) suppresses warmup even when warmup_runs > 0
+    monkeypatch.delenv("FAKE_ORACLE_SEQ_base_n1", raising=False)
+    trace_file.write_text("", encoding="utf-8")
+    res_nowarm = run_benchmark(
+        cfg_warm,
+        init_baseline=True,
+        no_clock_lock=True,
+        no_nvml=True,
+        no_warmup=True,
+        skip_cooldown=True,
+        skip_profile=True,
+        harness_root=tmp_path,
+    )
+    assert res_nowarm["decision"] == "KEEP"
+    assert res_nowarm["metrics"]["METRIC_CONFIRM_AB"] == "SKIPPED (baseline)"
+    nowarm_events = [json.loads(ln) for ln in trace_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert not any("warmup" in Path(e["json_out"]).name for e in nowarm_events)
+
+
+def test_stage1_thermal_noise_keep_vs_persistent_ab_regression_discard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    infer_repo = tmp_path / "infer-eval"
+    oracle_repo = tmp_path / "mini-oracle"
+    _init_git_repo(infer_repo, {"README.md": "infer-eval\n"}, branch="main")
+    _make_sequenced_oracle_repo(oracle_repo, branch="autoresearch/veto-arbitration")
+
+    results_dir = tmp_path / "results"
+    cfg = load_config(
+        _write_campaign_yaml(
+            tmp_path / "veto.yaml",
+            infer_eval_dir=infer_repo,
+            mini_oracle_dir=oracle_repo,
+            engine_workdir=oracle_repo,
+            results_dir=results_dir,
+        )
+    )
+
+    # Cold baseline recorded at n1=102.6, n16=850.0, pp2048=700.0
+    (oracle_repo / "src/kernels.cuh").write_text(
+        json.dumps({"id": "base", "tok_s": {"n1": 102.6, "n16": 850.0, "pp2048": 700.0}}),
+        encoding="utf-8",
+    )
+    _git(oracle_repo, "add", "src/kernels.cuh")
+    _git(oracle_repo, "commit", "-m", "baseline cold snapshot")
+
+    base = run_benchmark(
+        cfg,
+        init_baseline=True,
+        no_clock_lock=True,
+        no_nvml=True,
+        skip_cooldown=True,
+        skip_profile=True,
+        harness_root=tmp_path,
+    )
+    assert base["decision"] == "KEEP"
+
+    # Case A: Candidate has real +9.5% n16 gain, but warm stage-1 shows -3.5% on untouched n1
+    # vs cold baseline (exceeds max_regime_regression_pct=1.5%). During warm A/B, both base
+    # and cand run warm (~98.5 vs ~98.2 on n1, -0.3% median delta) -> must KEEP.
+    seq_base_n1 = tmp_path / "base_warm_n1.json"
+    seq_base_n1.write_text(json.dumps([98.5, 98.4, 98.5]), encoding="utf-8")
+    seq_cand_n1 = tmp_path / "cand_warm_n1.json"
+    # Stage-1: 99.0 (-3.5% vs cold 102.6); Pair 0: 96.4 (-2.13% transient), Pair 1: 98.2 (-0.20%), Pair 2: 98.2 (-0.30%)
+    seq_cand_n1.write_text(json.dumps([99.0, 96.4, 98.2, 98.2]), encoding="utf-8")
+    monkeypatch.setenv("FAKE_ORACLE_SEQ_base_n1", str(seq_base_n1))
+    monkeypatch.setenv("FAKE_ORACLE_SEQ_cand_n1", str(seq_cand_n1))
+
+    (oracle_repo / "src/kernels.cuh").write_text(
+        json.dumps({"id": "cand", "tok_s": {"n1": 98.2, "n16": 931.0, "pp2048": 705.0}}),
+        encoding="utf-8",
+    )
+    _git(oracle_repo, "add", "src/kernels.cuh")
+    _git(oracle_repo, "commit", "-m", "exp: real n16 tensor core gain with stage-1 thermal dip on n1")
+
+    res_keep = run_benchmark(
+        cfg,
+        no_clock_lock=True,
+        no_nvml=True,
+        skip_cooldown=True,
+        skip_profile=True,
+        harness_root=tmp_path,
+    )
+    assert res_keep["decision"] == "KEEP"
+    assert res_keep["metrics"]["METRIC_CONFIRM_AB"].startswith("PASS (3/3 pairs won")
+    assert "regimes=[" in res_keep["metrics"]["METRIC_CONFIRM_AB"]
+    assert "n1=-0.30%" in res_keep["metrics"]["METRIC_CONFIRM_AB"]
+
+    monkeypatch.delenv("FAKE_ORACLE_SEQ_base_n1", raising=False)
+    monkeypatch.delenv("FAKE_ORACLE_SEQ_cand_n1", raising=False)
+    state_after_keep = json.loads((results_dir / "mem-gate-camp" / "best_state.json").read_text(encoding="utf-8"))
+
+    # Case B: Candidate has huge composite gain (+15% n16, +15% pp2048) but a REAL persistent
+    # -3.0% regression on active regime n1 across A/B pairs -> must DISCARD (never KEEP).
+    (oracle_repo / "src/kernels.cuh").write_text(
+        json.dumps({"id": "regressed", "tok_s": {"n1": 95.0, "n16": 1070.0, "pp2048": 810.0}}),
+        encoding="utf-8",
+    )
+    _git(oracle_repo, "add", "src/kernels.cuh")
+    _git(oracle_repo, "commit", "-m", "exp: genuine n1 regression masked by n16/pp2048 gain")
+
+    res_discard = run_benchmark(
+        cfg,
+        no_clock_lock=True,
+        no_nvml=True,
+        skip_cooldown=True,
+        skip_profile=True,
+        harness_root=tmp_path,
+    )
+    assert res_discard["decision"] == "DISCARD"
+    assert res_discard["metrics"]["METRIC_CONFIRM_AB"].startswith("FAIL (")
+    assert "n1 regressed" in res_discard["metrics"]["METRIC_CONFIRM_AB"]
+    assert "regimes=[" in res_discard["metrics"]["METRIC_CONFIRM_AB"]
+
+    # Best state must remain untouched after DISCARD
+    state_after_discard = json.loads((results_dir / "mem-gate-camp" / "best_state.json").read_text(encoding="utf-8"))
+    assert state_after_discard == state_after_keep
