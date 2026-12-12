@@ -19,9 +19,12 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from harness.adapters import EngineAdapter, RegimeResult, get_adapter
+from harness.artifacts import ensure_status_file, inspect_repo_stamp, verify_goal_contract, write_goal_contract
 from harness.config import CampaignConfig, load_config
 from harness.hygiene import ClockLock, HygieneReport, run_preflight, run_with_record, wait_cooldown
+from harness.parity import ParityResult
 from harness.profile_hook import run_profile_hook
+from harness.tactics import TacticValidationError, inject_active_tactics_into_diag
 
 TSV_COLUMNS = [
     "timestamp",
@@ -73,17 +76,33 @@ def compute_composite_score(
     weights: dict[str, float],
     active: list[str],
 ) -> float:
+    if not active:
+        raise ValueError("active regimes list must not be empty")
     log_sum = 0.0
     w_sum = 0.0
     for r in active:
+        if r not in regimes_tok_s:
+            raise ValueError(f"Missing measured throughput for active regime {r!r}")
+        if r not in targets_tok_s:
+            raise ValueError(f"Missing target throughput for active regime {r!r}")
         val = float(regimes_tok_s[r])
         tgt = float(targets_tok_s[r])
         w = float(weights.get(r, 1.0))
-        if val <= 0 or tgt <= 0 or w <= 0:
-            raise ValueError(f"Non-positive score input for regime {r}: val={val}, tgt={tgt}, w={w}")
+        if (
+            not math.isfinite(val)
+            or not math.isfinite(tgt)
+            or not math.isfinite(w)
+            or val <= 0.0
+            or tgt <= 0.0
+            or w <= 0.0
+        ):
+            raise ValueError(f"Invalid score input for regime {r}: val={val}, tgt={tgt}, w={w}")
         log_sum += w * math.log(val / tgt)
         w_sum += w
-    return math.exp(log_sum / w_sum)
+    score = math.exp(log_sum / w_sum)
+    if not math.isfinite(score) or score <= 0.0:
+        raise ValueError(f"Non-finite or non-positive composite score: {score}")
+    return score
 
 
 def check_regression_veto(
@@ -94,14 +113,77 @@ def check_regression_veto(
 ) -> tuple[bool, list[str]]:
     reasons: list[str] = []
     for r in active:
-        b = best.get(r)
-        c = cand.get(r)
-        if b is None or b <= 0 or c is None:
+        b_raw = best.get(r)
+        c_raw = cand.get(r)
+        if b_raw is None or not math.isfinite(float(b_raw)) or float(b_raw) <= 0.0:
+            reasons.append(f"{r} invalid baseline ({b_raw})")
             continue
+        if c_raw is None or not math.isfinite(float(c_raw)) or float(c_raw) <= 0.0:
+            reasons.append(f"{r} invalid candidate throughput ({c_raw})")
+            continue
+        b = float(b_raw)
+        c = float(c_raw)
         delta_pct = (c - b) / b * 100.0
-        if delta_pct < -max_regression_pct:
+        if not math.isfinite(delta_pct) or delta_pct < -max_regression_pct:
             reasons.append(f"{r} regressed {delta_pct:.2f}% (limit -{max_regression_pct:.2f}%)")
     return bool(reasons), reasons
+
+
+def validate_parity_result(parity_res: ParityResult, cfg: CampaignConfig) -> tuple[bool, str]:
+    """Anti-vacuous-pass validation on any ParityResult returned by an adapter."""
+    if not parity_res.passed:
+        return False, parity_res.details or "parity failed"
+    if not parity_res.details or not parity_res.details.strip():
+        return False, "vacuous parity pass: empty details"
+
+    if parity_res.output_count is not None:
+        if parity_res.output_count <= 0:
+            return False, f"vacuous parity pass: output_count={parity_res.output_count}"
+        if parity_res.expected_count is not None and (
+            parity_res.expected_count <= 0 or parity_res.output_count != parity_res.expected_count
+        ):
+            return (
+                False,
+                f"vacuous parity pass: output_count={parity_res.output_count} != expected={parity_res.expected_count}",
+            )
+
+    if parity_res.cos is not None:
+        if not math.isfinite(parity_res.cos) or parity_res.cos < cfg.parity.min_cos or parity_res.cos > 1.0 + 1e-4:
+            return False, f"invalid parity cos={parity_res.cos} (required finite >= {cfg.parity.min_cos})"
+    elif cfg.engine.adapter == "mini_oracle":
+        return False, "vacuous parity pass: missing finite cos for mini_oracle"
+
+    if parity_res.checksum is not None:
+        if not math.isfinite(parity_res.checksum):
+            return False, f"invalid parity checksum={parity_res.checksum} (must be finite)"
+    elif cfg.engine.adapter == "mini_oracle":
+        return False, "vacuous parity pass: missing finite checksum for mini_oracle"
+
+    if parity_res.greedy_match_pct is not None:
+        if not math.isfinite(parity_res.greedy_match_pct) or parity_res.greedy_match_pct < 100.0:
+            return False, f"invalid greedy_match_pct={parity_res.greedy_match_pct}"
+    elif cfg.engine.adapter == "llama_cpp":
+        return False, "vacuous parity pass: missing greedy_match_pct for llama_cpp"
+
+    if parity_res.cos is None and parity_res.checksum is None and parity_res.greedy_match_pct is None:
+        return False, "vacuous parity pass: no numeric parity metric recorded"
+
+    return True, parity_res.details
+
+
+def validate_regime_metrics(regimes: dict[str, float], active: list[str]) -> tuple[bool, str]:
+    """Verify every active regime produced a strictly positive finite throughput."""
+    if not active:
+        return False, "no active regimes configured"
+    for r in active:
+        if r not in regimes:
+            return False, f"missing throughput for active regime {r}"
+        val = regimes[r]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return False, f"non-numeric throughput for regime {r}: {val!r}"
+        if not math.isfinite(val) or val <= 0.0:
+            return False, f"non-positive or non-finite throughput for regime {r}: {val}"
+    return True, "ok"
 
 
 def evaluate_ab_pairs(
@@ -201,12 +283,15 @@ def check_scope_and_branch(
 
     allowed_norm = PurePosixPath(allowed_file).as_posix()
     changed: list[str] = []
+    has_untracked = False
     if check_dirty:
         st = _git(engine_dir, "status", "--porcelain")
         if st.returncode != 0:
             return False, f"git status failed: {st.stderr.strip()}"
         for line in st.stdout.splitlines():
             if len(line) > 3:
+                if line[:2] == "??":
+                    has_untracked = True
                 path_part = line[3:].strip().split(" -> ")[-1].strip('"')
                 changed.append(PurePosixPath(path_part).as_posix())
     else:
@@ -219,7 +304,32 @@ def check_scope_and_branch(
     if violations:
         return False, f"out-of-scope files modified: {', '.join(violations)} (allowed: {allowed_norm})"
     if not changed:
-        return True, f"neutral (0 files modified, allowed={allowed_norm})"
+        return False, f"empty diff: no real modification detected in {allowed_norm}"
+
+    # Reject pure no-op/mode-only commits with zero line changes
+    if not check_dirty:
+        numstat = _git(engine_dir, "diff", "--numstat", "HEAD~1", "HEAD")
+        if numstat.returncode == 0:
+            has_content_delta = False
+            for ln in numstat.stdout.splitlines():
+                parts = ln.split("\t")
+                if len(parts) >= 2 and (parts[0] != "0" or parts[1] != "0"):
+                    has_content_delta = True
+                    break
+            if not has_content_delta:
+                return False, f"empty diff: zero content changes in {allowed_norm}"
+    elif not has_untracked:
+        numstat = _git(engine_dir, "diff", "--numstat", "HEAD")
+        if numstat.returncode == 0:
+            has_content_delta = False
+            for ln in numstat.stdout.splitlines():
+                parts = ln.split("\t")
+                if len(parts) >= 2 and (parts[0] != "0" or parts[1] != "0"):
+                    has_content_delta = True
+                    break
+            if not has_content_delta:
+                return False, f"empty diff: zero content changes in {allowed_norm}"
+
     return True, f"allowed_file={allowed_norm}"
 
 
@@ -363,6 +473,11 @@ def run_benchmark(
     campaign_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     iter_dir = campaign_dir / "iters" / ts
+    if iter_dir.exists():
+        suffix = 1
+        while (campaign_dir / "iters" / f"{ts}_{suffix}").exists():
+            suffix += 1
+        iter_dir = campaign_dir / "iters" / f"{ts}_{suffix}"
     iter_dir.mkdir(parents=True, exist_ok=True)
 
     infer_git = git_repo_info(cfg.paths.infer_eval_dir)
@@ -387,12 +502,14 @@ def run_benchmark(
     state_file = campaign_dir / "best_state.json"
     best_bin_dir = campaign_dir / "best_bin"
     tsv_path = campaign_dir / "results.tsv"
+    diag_txt_path = campaign_dir / "latest_diag.txt"
     diag_txt_rel = f"{cfg.paths.results_dir.as_posix()}/{cfg.campaign}/latest_diag.txt"
     best_state: dict[str, Any] = json.loads(state_file.read_text(encoding="utf-8")) if state_file.is_file() else {}
     best_score: float | None = float(best_state["score"]) if "score" in best_state else None
     best_regimes: dict[str, float] | None = best_state.get("regimes")
 
     metrics: dict[str, str] = {
+        "METRIC_GOAL": "SKIPPED",
         "METRIC_SCOPE": "SKIPPED",
         "METRIC_BUILD": "SKIPPED",
         "METRIC_PARITY": "SKIPPED",
@@ -403,6 +520,19 @@ def run_benchmark(
         "METRIC_DECISION": "CRASH",
         "METRIC_DIAG_PATH": diag_txt_rel,
     }
+
+    def _refresh_active_tactics() -> tuple[bool, str]:
+        try:
+            inject_active_tactics_into_diag(
+                diag_txt_path,
+                tactics_dir=root / "tactics",
+                arch=cfg.machine.arch,
+                target_engine=cfg.engine.adapter,
+                regime=cfg.profiling.regime,
+            )
+            return True, "ok"
+        except TacticValidationError as exc:
+            return False, str(exc)
 
     def _finalize(
         decision: str,
@@ -454,6 +584,26 @@ def run_benchmark(
             print(f"{key}:{' ' * max(1, 18 - len(key))}{val}")
         return {"decision": decision, "metrics": metrics, "row": row}
 
+    # 0. Verify immutable GOAL.md contract on every non-baseline iteration
+    if not init_baseline and (
+        best_score is not None
+        or (campaign_dir / "GOAL.md").exists()
+        or (campaign_dir / ".goal.sha256").exists()
+    ):
+        goal_ok, goal_msg = verify_goal_contract(
+            campaign_dir,
+            expected_sha_from_state=best_state.get("goal_sha256"),
+        )
+        metrics["METRIC_GOAL"] = f"{'PASS' if goal_ok else 'FAIL'} ({goal_msg})"
+        if not goal_ok:
+            return _finalize("INVALID")
+
+    # Validate & actively inject bounded tactics into latest_diag.txt (anti-routing miss)
+    tactics_ok, tactics_msg = _refresh_active_tactics()
+    if not tactics_ok:
+        metrics["METRIC_SCOPE"] = f"FAIL (invalid tactics schema: {tactics_msg})"
+        return _finalize("INVALID")
+
     # 1. Scope & branch guard
     scope_ok, scope_msg = check_scope_and_branch(
         cfg.paths.engine_workdir,
@@ -493,10 +643,11 @@ def run_benchmark(
         metrics["METRIC_BUILD"] = f"FAIL (snapshot: {exc})"
         return _finalize("CRASH")
 
-    # 4. Numerical parity gate BEFORE any timing
+    # 4. Numerical parity gate BEFORE any timing (with anti-vacuous-pass validation)
     parity_res = adapter.run_parity(cand_bin_dir, campaign_dir, iter_dir, init_baseline=init_baseline)
-    metrics["METRIC_PARITY"] = f"{'PASS' if parity_res.passed else 'FAIL'} ({parity_res.details})"
-    if not parity_res.passed:
+    parity_ok, parity_msg = validate_parity_result(parity_res, cfg)
+    metrics["METRIC_PARITY"] = f"{'PASS' if parity_ok else 'FAIL'} ({parity_msg})"
+    if not parity_ok:
         return _finalize("INVALID", parity_status="FAIL")
 
     # 5. Stage 1 timing + optional Stage 2 A/B confirmation under opt-in ClockLock
@@ -522,6 +673,11 @@ def run_benchmark(
                     return _finalize("HYGIENE_FAIL", parity_status="PASS", hygiene_status="FAIL")
                 stage1_regimes[regime] = res.tok_s
 
+            reg_ok, reg_msg = validate_regime_metrics(stage1_regimes, cfg.regimes.active)
+            if not reg_ok:
+                metrics["METRIC_REGIMES"] = f"INVALID ({reg_msg})"
+                return _finalize("INVALID", parity_status="PASS", hygiene_status="PASS")
+
             merged_s1 = _merge_hygiene(stage1_hyg)
             metrics["METRIC_HYGIENE"] = f"PASS ({merged_s1.summary_str()})"
             s1_score = compute_composite_score(
@@ -529,6 +685,23 @@ def run_benchmark(
             )
 
             if init_baseline:
+                _, goal_sha = write_goal_contract(
+                    campaign_dir,
+                    cfg,
+                    timestamp_utc=ts,
+                    infer_eval_repo=inspect_repo_stamp(cfg.paths.infer_eval_dir),
+                    mini_oracle_repo=inspect_repo_stamp(cfg.paths.mini_oracle_dir),
+                    engine_repo=inspect_repo_stamp(cfg.paths.engine_workdir),
+                )
+                metrics["METRIC_GOAL"] = f"PASS (initialized, sha256={goal_sha[:12]})"
+                ensure_status_file(
+                    campaign_dir,
+                    cfg,
+                    baseline_score=s1_score,
+                    baseline_regimes=stage1_regimes,
+                    commit=engine_git.sha,
+                    timestamp_utc=ts,
+                )
                 _swap_best_bin(cand_bin_dir, best_bin_dir)
                 _atomic_write_json(
                     state_file,
@@ -537,10 +710,12 @@ def run_benchmark(
                         "regimes": stage1_regimes,
                         "commit": engine_git.sha,
                         "updated_utc": ts,
+                        "goal_sha256": goal_sha,
                     },
                 )
                 if not skip_profile:
                     run_profile_hook(adapter, best_bin_dir, cfg, campaign_dir, iter_dir, is_baseline=True)
+                _refresh_active_tactics()
                 metrics["METRIC_CONFIRM_AB"] = "SKIPPED (baseline)"
                 return _finalize(
                     "KEEP",
@@ -603,6 +778,10 @@ def run_benchmark(
                                 confirm_status="ABORTED",
                             )
                         shot_vals[side][regime] = res.tok_s
+                    side_ok, side_msg = validate_regime_metrics(shot_vals[side], cfg.regimes.active)
+                    if not side_ok:
+                        metrics["METRIC_REGIMES"] = f"INVALID ({side_msg})"
+                        return _finalize("INVALID", parity_status="PASS", hygiene_status="PASS")
                 pairs_a.append(shot_vals["A"])
                 pairs_b.append(shot_vals["B"])
 
@@ -630,17 +809,18 @@ def run_benchmark(
 
             if ab.passed:
                 _swap_best_bin(cand_bin_dir, best_bin_dir)
-                _atomic_write_json(
-                    state_file,
-                    {
-                        "score": confirmed_score,
-                        "regimes": ab.median_b,
-                        "commit": engine_git.sha,
-                        "updated_utc": ts,
-                    },
-                )
+                next_state: dict[str, Any] = {
+                    "score": confirmed_score,
+                    "regimes": ab.median_b,
+                    "commit": engine_git.sha,
+                    "updated_utc": ts,
+                }
+                if best_state.get("goal_sha256"):
+                    next_state["goal_sha256"] = best_state["goal_sha256"]
+                _atomic_write_json(state_file, next_state)
                 if not skip_profile:
                     run_profile_hook(adapter, best_bin_dir, cfg, campaign_dir, iter_dir, is_baseline=False)
+                _refresh_active_tactics()
                 return _finalize(
                     "KEEP",
                     score=confirmed_score,
@@ -658,6 +838,9 @@ def run_benchmark(
                 hygiene_status="PASS",
                 confirm_status="FAIL",
             )
+    except ValueError as exc:
+        metrics["METRIC_REGIMES"] = f"INVALID ({exc})"
+        return _finalize("INVALID", parity_status="PASS")
     except Exception as exc:
         metrics["METRIC_BUILD"] = f"{metrics['METRIC_BUILD']} (runtime error: {exc})"
         return _finalize("CRASH", parity_status="PASS")

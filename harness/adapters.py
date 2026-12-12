@@ -3,6 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -14,12 +15,38 @@ from harness.config import CampaignConfig
 from harness.parity import ParityResult, verify_llamacpp_parity, verify_mini_oracle_parity
 
 _METRIC_FLOAT_RE = {
-    "tok_s": re.compile(r"^METRIC_TOK_S:\s*([0-9.eE+-]+)", re.MULTILINE),
-    "eff_bw_gbs": re.compile(r"^METRIC_EFF_BW_GBS:\s*([0-9.eE+-]+)", re.MULTILINE),
-    "mbu_pct": re.compile(r"^METRIC_MBU_PCT:\s*([0-9.eE+-]+)", re.MULTILINE),
-    "sol_memcpy_gbs": re.compile(r"^METRIC_SOL_MEMCPY_GBS:\s*([0-9.eE+-]+)", re.MULTILINE),
+    "tok_s": re.compile(r"^METRIC_TOK_S:\s*([^\s]+)", re.MULTILINE),
+    "eff_bw_gbs": re.compile(r"^METRIC_EFF_BW_GBS:\s*([^\s]+)", re.MULTILINE),
+    "mbu_pct": re.compile(r"^METRIC_MBU_PCT:\s*([^\s]+)", re.MULTILINE),
+    "sol_memcpy_gbs": re.compile(r"^METRIC_SOL_MEMCPY_GBS:\s*([^\s]+)", re.MULTILINE),
 }
 _LLAMA_BENCH_ROW_RE = re.compile(r"^\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|(.+)\|$")
+
+
+def _validate_positive_finite(value: Any, name: str, regime: str) -> float:
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"Missing or non-numeric {name} for regime {regime}")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Non-numeric {name}={value!r} for regime {regime}") from exc
+    if not math.isfinite(num) or num <= 0.0:
+        raise ValueError(f"Non-positive or non-finite {name}={num} for regime {regime}")
+    return num
+
+
+def _validate_optional_finite(value: Any, name: str, regime: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid boolean {name} for regime {regime}")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Non-numeric {name}={value!r} for regime {regime}") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"Non-finite {name}={num} for regime {regime}")
+    return num
 
 
 @dataclass(frozen=True)
@@ -97,19 +124,27 @@ class EngineAdapter(ABC):
     ) -> RegimeResult:
         log_dir.mkdir(parents=True, exist_ok=True)
         out_json = log_dir / f"{tag}_{regime}.json"
+        if out_json.exists():
+            out_json.unlink()
         log_path = log_dir / f"{tag}_{regime}.log"
         cmd = self.regime_command(bin_dir, regime, out_json=out_json)
         exec_fn = runner or default_cmd_runner
         proc = exec_fn(cmd, log_path, self.cfg.validation.regime_timeout_s)
         if proc.returncode != 0:
             raise RuntimeError(f"Regime {regime} failed (exit={proc.returncode}); see {log_path}")
+        if not proc.stdout.strip() and not out_json.is_file():
+            raise ValueError(f"Regime {regime} produced empty output (no stdout and no JSON); see {log_path}")
         res = self.parse_regime_output(regime, proc.stdout, out_json=out_json)
+        tok_s = _validate_positive_finite(res.tok_s, "tok_s", regime)
+        eff_bw = _validate_optional_finite(res.eff_bw_gbs, "eff_bw_gbs", regime)
+        mbu_pct = _validate_optional_finite(res.mbu_pct, "mbu_pct", regime)
+        sol_bw = _validate_optional_finite(res.sol_memcpy_gbs, "sol_memcpy_gbs", regime)
         return RegimeResult(
             regime=res.regime,
-            tok_s=res.tok_s,
-            eff_bw_gbs=res.eff_bw_gbs,
-            mbu_pct=res.mbu_pct,
-            sol_memcpy_gbs=res.sol_memcpy_gbs,
+            tok_s=tok_s,
+            eff_bw_gbs=eff_bw,
+            mbu_pct=mbu_pct,
+            sol_memcpy_gbs=sol_bw,
             raw_metrics=res.raw_metrics,
             log_path=log_path,
         )
@@ -189,7 +224,10 @@ class MiniOracleAdapter(EngineAdapter):
 
     def parse_regime_output(self, regime: str, stdout: str, out_json: Path | None = None) -> RegimeResult:
         data: dict[str, Any] = {}
-        if out_json is not None and out_json.is_file():
+        has_json = out_json is not None and out_json.is_file()
+        if not stdout.strip() and not has_json:
+            raise ValueError(f"Empty output for mini-oracle regime {regime}")
+        if has_json and out_json is not None:
             try:
                 loaded = json.loads(out_json.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
@@ -201,17 +239,15 @@ class MiniOracleAdapter(EngineAdapter):
             if key not in data:
                 m = pattern.search(stdout)
                 if m:
-                    data[key] = float(m.group(1))
+                    data[key] = m.group(1)
 
-        tok_s = data.get("tok_s")
-        if tok_s is None or float(tok_s) <= 0:
-            raise ValueError(f"Could not parse positive tok_s for mini-oracle regime {regime}")
+        tok_s = _validate_positive_finite(data.get("tok_s"), "tok_s", regime)
         return RegimeResult(
             regime=regime,
-            tok_s=float(tok_s),
-            eff_bw_gbs=float(data["eff_bw_gbs"]) if data.get("eff_bw_gbs") is not None else None,
-            mbu_pct=float(data["mbu_pct"]) if data.get("mbu_pct") is not None else None,
-            sol_memcpy_gbs=float(data["sol_memcpy_gbs"]) if data.get("sol_memcpy_gbs") is not None else None,
+            tok_s=tok_s,
+            eff_bw_gbs=_validate_optional_finite(data.get("eff_bw_gbs"), "eff_bw_gbs", regime),
+            mbu_pct=_validate_optional_finite(data.get("mbu_pct"), "mbu_pct", regime),
+            sol_memcpy_gbs=_validate_optional_finite(data.get("sol_memcpy_gbs"), "sol_memcpy_gbs", regime),
             raw_metrics=data,
         )
 
@@ -305,10 +341,13 @@ class LlamaCppAdapter(EngineAdapter):
 
     def parse_regime_output(self, regime: str, stdout: str, out_json: Path | None = None) -> RegimeResult:
         del out_json
+        if not stdout.strip():
+            raise ValueError(f"Empty llama-batched-bench output for regime {regime}")
         # 1. Explicit METRIC_TOK_S override if present
         m_explicit = _METRIC_FLOAT_RE["tok_s"].search(stdout)
         if m_explicit:
-            return RegimeResult(regime=regime, tok_s=float(m_explicit.group(1)))
+            tok_s = _validate_positive_finite(m_explicit.group(1), "tok_s", regime)
+            return RegimeResult(regime=regime, tok_s=tok_s)
 
         # 2. Standard llama-batched-bench markdown table:
         # | PP | TG | PL | N_KV | T_PP s | S_PP t/s | T_TG s | S_TG t/s | T s | S t/s |
@@ -328,7 +367,7 @@ class LlamaCppAdapter(EngineAdapter):
                 s_pp = nums[2]
                 s_tg = nums[4]
                 tok_s = s_pp if regime == "pp2048" else s_tg
-                if tok_s > 0:
+                if math.isfinite(tok_s) and tok_s > 0.0:
                     return RegimeResult(
                         regime=regime,
                         tok_s=tok_s,
@@ -339,9 +378,9 @@ class LlamaCppAdapter(EngineAdapter):
         m_gen = re.findall(r"([0-9]+(?:\.[0-9]+)?)\s*(?:tok/s|tokens/s|t/s)", stdout, re.IGNORECASE)
         if m_gen:
             val = float(m_gen[-1])
-            if val > 0:
+            if math.isfinite(val) and val > 0.0:
                 return RegimeResult(regime=regime, tok_s=val)
-        raise ValueError(f"Could not parse tok/s from llama-batched-bench output for regime {regime}")
+        raise ValueError(f"Could not parse positive finite tok/s from llama-batched-bench output for regime {regime}")
 
     def ncu_command(self, bin_dir: Path, regime: str) -> list[str]:
         if self.cfg.engine.gguf_path is None:
