@@ -13,7 +13,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Sequence
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -260,7 +260,7 @@ def git_commit_subject(repo_dir: Path) -> str:
 def check_scope_and_branch(
     engine_dir: Path,
     harness_root: Path,
-    allowed_file: str,
+    allowed_file: str | Sequence[str],
     *,
     allow_main: bool,
     check_dirty: bool,
@@ -281,7 +281,10 @@ def check_scope_and_branch(
     if is_baseline:
         return True, f"baseline on branch={info.branch}"
 
-    allowed_norm = PurePosixPath(allowed_file).as_posix()
+    raw_allowed = [allowed_file] if isinstance(allowed_file, str) else list(allowed_file)
+    allowed_norm_list = list(dict.fromkeys(PurePosixPath(p).as_posix() for p in raw_allowed))
+    allowed_set = set(allowed_norm_list)
+    allowed_display = ", ".join(allowed_norm_list)
     changed: list[str] = []
     has_untracked = False
     if check_dirty:
@@ -300,11 +303,11 @@ def check_scope_and_branch(
             return False, f"git diff HEAD~1 HEAD failed: {diff.stderr.strip()}"
         changed = [PurePosixPath(ln.strip()).as_posix() for ln in diff.stdout.splitlines() if ln.strip()]
 
-    violations = [f for f in changed if f != allowed_norm]
+    violations = [f for f in changed if f not in allowed_set]
     if violations:
-        return False, f"out-of-scope files modified: {', '.join(violations)} (allowed: {allowed_norm})"
+        return False, f"out-of-scope files modified: {', '.join(violations)} (allowed: {allowed_display})"
     if not changed:
-        return False, f"empty diff: no real modification detected in {allowed_norm}"
+        return False, f"empty diff: no real modification detected in {allowed_display}"
 
     # Reject pure no-op/mode-only commits with zero line changes
     if not check_dirty:
@@ -317,7 +320,7 @@ def check_scope_and_branch(
                     has_content_delta = True
                     break
             if not has_content_delta:
-                return False, f"empty diff: zero content changes in {allowed_norm}"
+                return False, f"empty diff: zero content changes in {allowed_display}"
     elif not has_untracked:
         numstat = _git(engine_dir, "diff", "--numstat", "HEAD")
         if numstat.returncode == 0:
@@ -328,9 +331,11 @@ def check_scope_and_branch(
                     has_content_delta = True
                     break
             if not has_content_delta:
-                return False, f"empty diff: zero content changes in {allowed_norm}"
+                return False, f"empty diff: zero content changes in {allowed_display}"
 
-    return True, f"allowed_file={allowed_norm}"
+    if len(allowed_norm_list) == 1:
+        return True, f"allowed_file={allowed_norm_list[0]}"
+    return True, f"allowed_files={allowed_display}"
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -608,7 +613,7 @@ def run_benchmark(
     scope_ok, scope_msg = check_scope_and_branch(
         cfg.paths.engine_workdir,
         root,
-        cfg.scope.allowed_file,
+        cfg.scope.allowed_files,
         allow_main=allow_main,
         check_dirty=check_dirty,
         is_baseline=init_baseline,

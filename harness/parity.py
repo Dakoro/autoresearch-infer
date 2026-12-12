@@ -129,6 +129,7 @@ def verify_mini_oracle_parity(
             str(json_out),
         ]
     )
+    cmd.extend(arg for arg in cfg.engine.extra_args if arg != "--skip-parity")
     proc = _run_and_log(cmd, timeout_s=cfg.validation.parity_timeout_s, log_path=log_path)
     if proc is None:
         return ParityResult(False, f"timeout after {cfg.validation.parity_timeout_s}s", log_path=log_path)

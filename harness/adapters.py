@@ -254,6 +254,7 @@ class MiniOracleAdapter(EngineAdapter):
     def ncu_command(self, bin_dir: Path, regime: str) -> list[str]:
         cmd = self._base_args(bin_dir, regime)
         cmd.extend(["--skip-parity", "--skip-sol", "--steps", "2"])
+        cmd.extend(self.cfg.engine.extra_args)
         return cmd
 
 

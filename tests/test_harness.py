@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 import yaml
 
+from harness.adapters import MiniOracleAdapter
 from harness.bench import (
     check_regression_veto,
     compute_composite_score,
@@ -19,7 +20,7 @@ from harness.bench import (
     run_benchmark,
 )
 from harness.calibrate import calibrate_target, format_calibration_plan
-from harness.config import load_config
+from harness.config import ConfigError, load_config
 from harness.hygiene import HygieneReport, evaluate_hygiene_json
 from harness.parity import verify_llamacpp_parity, verify_mini_oracle_parity
 
@@ -476,3 +477,109 @@ def test_ab_quorum_logic() -> None:
     )
     assert ab_fail.passed is False
     assert ab_fail.pairs_won == 1
+
+
+def test_scope_allowed_files_compat_goal_and_extra_args(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    infer_repo = tmp_path / "infer-eval"
+    oracle_repo = tmp_path / "mini-oracle"
+    _init_git_repo(infer_repo, {"README.md": "infer-eval\n"}, branch="main")
+    _make_fake_oracle_repo(oracle_repo, branch="autoresearch/multi-scope")
+    (oracle_repo / "src/layer_graph.cuh").write_text("// initial graph\n", encoding="utf-8")
+    (oracle_repo / "src/parity.cuh").write_text("// immutable parity\n", encoding="utf-8")
+    (oracle_repo / "src/main.cu").write_text("// immutable main\n", encoding="utf-8")
+    _git(oracle_repo, "add", ".")
+    _git(oracle_repo, "commit", "-m", "add graph, parity, and main files")
+
+    results_dir = tmp_path / "results"
+    cfg_path = _write_campaign_yaml(
+        tmp_path / "multi_scope.yaml",
+        infer_eval_dir=infer_repo,
+        mini_oracle_dir=oracle_repo,
+        engine_workdir=oracle_repo,
+        results_dir=results_dir,
+    )
+
+    # 1. Backward compatibility with legacy single scope.allowed_file
+    legacy_cfg = load_config(cfg_path)
+    assert legacy_cfg.scope.allowed_file == "src/kernels.cuh"
+    assert legacy_cfg.scope.allowed_files == ("src/kernels.cuh",)
+
+    # 2. Switch to multi-file scope.allowed_files + explicit/PDL/multistream extra_args
+    raw_yaml = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw_yaml["scope"] = {"allowed_files": ["src/kernels.cuh", "src/layer_graph.cuh"]}
+    extra_flags = ["--graph-mode", "explicit", "--pdl", "1", "--multistream", "1"]
+    raw_yaml["engine"]["extra_args"] = extra_flags
+    cfg_path.write_text(yaml.safe_dump(raw_yaml, sort_keys=False), encoding="utf-8")
+
+    cfg = load_config(cfg_path)
+    assert cfg.scope.allowed_files == ("src/kernels.cuh", "src/layer_graph.cuh")
+    assert cfg.scope.allowed_file == "src/kernels.cuh"
+
+    # Reject empty or unsafe scope.allowed_files
+    bad_yaml = tmp_path / "bad_scope.yaml"
+    bad_raw = dict(raw_yaml)
+    bad_raw["scope"] = {"allowed_files": []}
+    bad_yaml.write_text(yaml.safe_dump(bad_raw, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(bad_yaml)
+    bad_raw["scope"] = {"allowed_files": ["src/kernels.cuh", "../escape.cuh"]}
+    bad_yaml.write_text(yaml.safe_dump(bad_raw, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(bad_yaml)
+
+    # 3. Verify MiniOracleAdapter forwards extra_args without collision
+    adapter = MiniOracleAdapter(cfg)
+    regime_cmd = adapter.regime_command(tmp_path / "bin", "n1", out_json=tmp_path / "out.json")
+    ncu_cmd = adapter.ncu_command(tmp_path / "bin", "n1")
+    for cmd in (regime_cmd, ncu_cmd):
+        assert cmd[-len(extra_flags) :] == extra_flags
+        assert cmd.count("--graph-mode") == 1
+        assert cmd.count("--pdl") == 1
+        assert cmd.count("--multistream") == 1
+
+    # Mock profile hook for end-to-end scope + GOAL.md checks
+    def _fake_profile_hook(adp, bin_dir, c, campaign_dir, log_dir, *, is_baseline=False):
+        del adp, bin_dir, c, log_dir, is_baseline
+        (campaign_dir / "latest_diag.txt").write_text("diag\n", encoding="utf-8")
+        return campaign_dir / "latest_diag.json", campaign_dir / "latest_diag.txt"
+
+    monkeypatch.setattr("harness.bench.run_profile_hook", _fake_profile_hook)
+
+    # Baseline creates GOAL.md listing all allowed_files
+    base = run_benchmark(
+        cfg,
+        init_baseline=True,
+        no_clock_lock=True,
+        no_nvml=True,
+        skip_cooldown=True,
+        harness_root=tmp_path,
+    )
+    assert base["decision"] == "KEEP"
+    goal_text = (results_dir / "test-camp" / "GOAL.md").read_text(encoding="utf-8")
+    assert "`src/kernels.cuh`" in goal_text
+    assert "`src/layer_graph.cuh`" in goal_text
+    parity_logs = list((results_dir / "test-camp" / "iters").glob("*/parity_mini_oracle.log"))
+    assert parity_logs
+    assert "--graph-mode explicit --pdl 1 --multistream 1" in parity_logs[0].read_text(encoding="utf-8")
+
+    # 4. Edit to second allowed file (src/layer_graph.cuh) is accepted
+    (oracle_repo / "src/layer_graph.cuh").write_text("// explicit PDL edge\n", encoding="utf-8")
+    _git(oracle_repo, "add", "src/layer_graph.cuh")
+    _git(oracle_repo, "commit", "-m", "exp: tune layer graph")
+    res_ok = run_benchmark(cfg, no_clock_lock=True, no_nvml=True, skip_cooldown=True, harness_root=tmp_path)
+    assert res_ok["metrics"]["METRIC_SCOPE"].startswith("PASS")
+    assert res_ok["decision"] != "SCOPE_VIOLATION"
+    _git(oracle_repo, "reset", "--hard", "HEAD~1")
+
+    # 5. Edit touching locked file outside allowed_files (src/parity.cuh) is rejected
+    (oracle_repo / "src/layer_graph.cuh").write_text("// legal edit\n", encoding="utf-8")
+    (oracle_repo / "src/parity.cuh").write_text("// tampered parity\n", encoding="utf-8")
+    _git(oracle_repo, "add", "src/layer_graph.cuh", "src/parity.cuh")
+    _git(oracle_repo, "commit", "-m", "exp: illegal parity edit")
+    res_bad = run_benchmark(cfg, no_clock_lock=True, no_nvml=True, skip_cooldown=True, harness_root=tmp_path)
+    assert res_bad["decision"] == "SCOPE_VIOLATION"
+    assert res_bad["metrics"]["METRIC_SCOPE"].startswith("FAIL")
+    assert "src/parity.cuh" in res_bad["metrics"]["METRIC_SCOPE"]
+    _git(oracle_repo, "reset", "--hard", "HEAD~1")

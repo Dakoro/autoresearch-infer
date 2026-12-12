@@ -96,6 +96,13 @@ def render_goal_markdown(
         regime_rows.append(f"| `{r}` | {w:.3f} ({w_norm * 100.0:.1f}%) | {tgt:.2f} |")
     regime_table = "\n".join(regime_rows)
 
+    allowed_md = ", ".join(f"`{p}`" for p in cfg.scope.allowed_files)
+    allowed_label = (
+        "Allowed Mutable File (sole authorized edit target)"
+        if len(cfg.scope.allowed_files) == 1
+        else "Allowed Mutable Files (sole authorized edit targets)"
+    )
+
     lines = [
         f"# GOAL — `{cfg.campaign}`",
         "",
@@ -122,7 +129,7 @@ def render_goal_markdown(
         f"- **Adapter**: `{cfg.engine.adapter}`",
         f"- **Model Profile / Quant**: `{cfg.engine.model_profile}` / `{cfg.engine.quant}`",
         f"- **GGUF Path**: `{cfg.engine.gguf_path}`",
-        f"- **Allowed Mutable File (sole authorized edit target)**: `{cfg.scope.allowed_file}`",
+        f"- **{allowed_label}**: {allowed_md}",
         "",
         "## Active Regimes, Weights & Speed-of-Light Targets",
         "",

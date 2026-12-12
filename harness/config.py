@@ -51,6 +51,11 @@ class EngineConfig:
 @dataclass(frozen=True)
 class ScopeConfig:
     allowed_file: str
+    allowed_files: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.allowed_files:
+            object.__setattr__(self, "allowed_files", (self.allowed_file,))
 
 
 @dataclass(frozen=True)
@@ -127,13 +132,38 @@ def _require_dict(data: dict[str, Any], key: str) -> dict[str, Any]:
     return val
 
 
-def _validate_allowed_file(raw: Any) -> str:
+def _validate_allowed_file(raw: Any, field_name: str = "scope.allowed_file") -> str:
     if not isinstance(raw, str) or not raw.strip():
-        raise ConfigError("scope.allowed_file must be a non-empty relative path")
+        raise ConfigError(f"{field_name} must be a non-empty relative path")
     p = PurePosixPath(raw.strip())
     if p.is_absolute() or ".." in p.parts:
-        raise ConfigError(f"scope.allowed_file must be a safe relative path: {raw!r}")
+        raise ConfigError(f"{field_name} must be a safe relative path: {raw!r}")
     return p.as_posix()
+
+
+def _parse_scope_config(s_raw: dict[str, Any]) -> ScopeConfig:
+    has_single = "allowed_file" in s_raw and s_raw.get("allowed_file") is not None
+    has_multi = "allowed_files" in s_raw and s_raw.get("allowed_files") is not None
+
+    if not has_single and not has_multi:
+        raise ConfigError("scope must specify 'allowed_file' or a non-empty list 'allowed_files'")
+
+    ordered: list[str] = []
+    if has_multi:
+        raw_list = s_raw.get("allowed_files")
+        if not isinstance(raw_list, list) or not raw_list:
+            raise ConfigError("scope.allowed_files must be a non-empty list of relative paths")
+        for item in raw_list:
+            norm = _validate_allowed_file(item, field_name="scope.allowed_files")
+            if norm not in ordered:
+                ordered.append(norm)
+
+    if has_single:
+        single_norm = _validate_allowed_file(s_raw.get("allowed_file"), field_name="scope.allowed_file")
+        if single_norm not in ordered:
+            ordered.insert(0, single_norm)
+
+    return ScopeConfig(allowed_file=ordered[0], allowed_files=tuple(ordered))
 
 
 def load_config(path: str | Path) -> CampaignConfig:
@@ -195,7 +225,7 @@ def load_config(path: str | Path) -> CampaignConfig:
     )
 
     s_raw = _require_dict(raw, "scope")
-    scope = ScopeConfig(allowed_file=_validate_allowed_file(s_raw.get("allowed_file")))
+    scope = _parse_scope_config(s_raw)
 
     r_raw = _require_dict(raw, "regimes")
     active = [str(r) for r in r_raw.get("active", [])]
